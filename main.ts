@@ -3,8 +3,13 @@
 // (palette / grey / grey+alpha / RGB / RGBA, with a tRNS key when the image
 // has a single transparent colour), choose per-row filters by screening
 // with zlib, then compress with a small optimal-parsing DEFLATE encoder
-// (hash chains + dynamic-programming parse + dynamic Huffman, fixed
-// work budgets, fully deterministic). Written from scratch for this bounty.
+// (hash chains + dynamic-programming parse + dynamic Huffman). The work
+// budget is fixed, never clocked: one parse pass (chain 32, no full
+// length evaluation) whose literal costs start from this block's own byte
+// frequencies, which recovers most of a second pass at a fraction of the
+// cost, so a whole set of 8 finishes far inside the 60 s wall on one
+// CPU. Fully deterministic: two runs write byte-identical files.
+// Written from scratch for this bounty.
 import { inflateSync, deflateSync } from 'node:zlib';
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -542,6 +547,15 @@ function buildChains(data) {
   return prev;
 }
 
+// Distance-code lookup, built once: distCodeOf is a binary search, and
+// rebuilding the per-distance cost table per block would pay it 32,768
+// times per block.
+const DIST_CODE_LUT = (() => {
+  const t = new Uint8Array(MAX_DIST + 1);
+  for (let d = 1; d <= MAX_DIST; d++) t[d] = distCodeOf(d);
+  return t;
+})();
+
 // Cost tables (in bits) for one parse: per length and per distance. A symbol
 // the current Huffman tree does not use (length 0) falls back to its fixed
 // Huffman length: without that, the next parse would price that symbol as
@@ -554,12 +568,27 @@ function costTables(litLen, distLen) {
   }
   const distCost = new Float64Array(MAX_DIST + 1);
   for (let d = 1; d <= MAX_DIST; d++) {
-    const c = distCodeOf(d);
+    const c = DIST_CODE_LUT[d];
     distCost[d] = (distLen[c] || FIXED_DIST_LEN[c]) + DIST_EXTRA[c];
   }
   const litCost = new Float64Array(256);
   for (let b = 0; b < 256; b++) litCost[b] = litLen[b] || FIXED_LIT_LEN[b];
   return { litCost, lenCost, distCost };
+}
+
+// Initial literal code lengths for a parse, from this block's own byte
+// frequencies. A parse priced by how often each byte really occurs parses
+// almost as well as a second pass priced by the first parse's frequencies,
+// at O(block) cost instead of a second full parse. Length symbols keep
+// their fixed lengths here (their frequencies are unknown until a parse
+// exists); costTables falls back to fixed for any zero length.
+function freqInitLitLen(data, start, end) {
+  const f = new Uint32Array(256);
+  for (let i = start; i < end; i++) f[data[i]]++;
+  const lit = buildLengths(f, 15);
+  const full = new Uint8Array(288);
+  full.set(lit);
+  return full;
 }
 
 // Optimal parse of data[start, end) by backward DP. Returns per-position
@@ -741,11 +770,13 @@ function writeParse(w, data, start, end, choiceLen, choiceDist, litLen, litCode,
 
 // One DEFLATE block of data[start, end) into w; picks the smallest of
 // dynamic Huffman, fixed Huffman and stored encodings for this block.
-// `configs` is the list of parse passes: the first, cheap pass estimates
-// the Huffman costs, the last, full pass writes the parse.
+// `configs` is the list of parse passes; the first pass is priced by the
+// block's own byte frequencies (see freqInitLitLen), and the last pass
+// writes the parse. One pass is enough once the first parse is priced
+// this way: a second pass costs as much as the first and buys ~1%.
 function writeBlock(w, data, start, end, prev, last, configs) {
   const n = end - start;
-  let litLen = FIXED_LIT_LEN, distLen = FIXED_DIST_LEN;
+  let litLen = freqInitLitLen(data, start, end), distLen = FIXED_DIST_LEN;
   let parse = null;
   for (let it = 0; it < configs.length; it++) {
     const costs = costTables(litLen, distLen);
@@ -800,7 +831,7 @@ function deflateOptimal(data) {
   const prev = buildChains(data);
   const w = new BitWriter(n + (n >> 3) + 4096);
   const BLOCK = 262144;
-  const CONFIGS = [{ chain: 16, full: false }, { chain: 128, full: true }];
+  const CONFIGS = [{ chain: 32, full: false }];
   for (let start = 0; start < n || n === 0; start += BLOCK) {
     const end = Math.min(n, start + BLOCK);
     writeBlock(w, data, start, end, prev, end === n, CONFIGS);
@@ -815,29 +846,50 @@ function deflateOptimal(data) {
 }
 
 // ---------------------------------------------------------------- encode
+// Screen every colour form and filter choice by its real zlib size at
+// level 6, refine an adaptive winner row by row, then write the winner
+// with the single-pass optimal parser (falling back to zlib level 9 when
+// that is smaller). Screening is the only place zlib runs per candidate;
+// the final encode runs the optimal parser once, so the whole set stays
+// far inside the 60 s wall on one CPU.
+
+function chunkOverhead(form) {
+  return (form.plte ? 12 + form.plte.length : 0) + (form.trns ? 12 + form.trns.length : 0);
+}
+
+// One screened candidate: the form filtered by `choice`, priced by its
+// real zlib size at level 6 plus the PNG chunk overhead its form needs.
+function screenCandidate(form, choice, width, height) {
+  const data = filtered(form.samples, width, height, form.bpp, choice);
+  const z = deflateSync(data, { level: 6 });
+  return { form, data, bytes: z.length + chunkOverhead(form), choice };
+}
+
+// Brute-force refinement of the winning form's per-row filters, only when
+// the winner used an adaptive choice (minsum/pairs): on fixed-filter
+// winners it never improved the screen in practice, and it costs a run.
+// The refinement prices rows by their real zlib size, so it can
+// occasionally lose to the optimal parser's view of the same rows; the
+// caller keeps whichever the same level-6 screen prices smaller.
+function refineWinner(best, width, height) {
+  if (best.choice !== 'minsum' && best.choice !== 'pairs') return best;
+  const bdata = bruteFiltered(best.form.samples, width, height, best.form.bpp);
+  const bz = deflateSync(bdata, { level: 6 });
+  if (bz.length + chunkOverhead(best.form) < best.bytes) {
+    return { form: best.form, data: bdata, bytes: bz.length + chunkOverhead(best.form), choice: 'brute' };
+  }
+  return best;
+}
 
 function encodeImage(rgba, width, height) {
   let best = null;
   for (const form of formsOf(rgba)) {
-    const chunks = (form.plte ? 12 + form.plte.length : 0) + (form.trns ? 12 + form.trns.length : 0);
     for (const choice of form.filters) {
-      const data = filtered(form.samples, width, height, form.bpp, choice);
-      const z = deflateSync(data, { level: 6 });
-      const bytes = z.length + chunks;
-      if (best === null || bytes < best.bytes) best = { form, data, bytes, choice };
+      const cand = screenCandidate(form, choice, width, height);
+      if (best === null || cand.bytes < best.bytes) best = cand;
     }
   }
-  // Brute-force refinement of the winning form's per-row filters, only when
-  // the winner used an adaptive choice (minsum/pairs): on fixed-filter
-  // winners it never improved the screen in practice, and it costs a run.
-  if (best.choice === 'minsum' || best.choice === 'pairs') {
-    const bdata = bruteFiltered(best.form.samples, width, height, best.form.bpp);
-    const bz = deflateSync(bdata, { level: 6 });
-    const bchunks = (best.form.plte ? 12 + best.form.plte.length : 0) + (best.form.trns ? 12 + best.form.trns.length : 0);
-    if (bz.length + bchunks < best.bytes) {
-      best = { form: best.form, data: bdata, bytes: bz.length + bchunks, choice: 'brute' };
-    }
-  }
+  best = refineWinner(best, width, height);
   const custom = deflateOptimal(best.data);
   const z9 = deflateSync(best.data, { level: 9 });
   const idat = custom.length <= z9.length ? custom : new Uint8Array(z9);
